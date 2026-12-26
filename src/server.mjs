@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID, randomBytes } from 'node:crypto';
 import {createProvider,displaySnapshot,isTerminal,canFollow,safeHttps,buildInput,validateAnswer} from './provider.mjs';
+import {durableBudget,reviewerAuthorized,reviewerConfig} from './reviewer.mjs';
 import {createDemoProvider} from './demo.mjs';
 
 const publicRoot=new URL('../public/',import.meta.url);
@@ -15,15 +16,21 @@ const cleanBody = async req => {
  return JSON.parse(Buffer.concat(data).toString()||'{}');
 };
 
-export function createApp({provider=null,demo=false,allowLive=false}={}) {
+export function createApp({provider=null,demo=false,allowLive=false,budget=null,reviewer=null,providerScopeVerified=false}={}) {
  const sessions=new Map();
+ const liveReady=!!(allowLive&&provider&&budget&&providerScopeVerified);
+ async function reserve(res){
+   if(demo)return true;
+   if(!liveReady||!await budget.reserve()){fail(res,429,'Live generation is locked or the fixed review budget is exhausted.');return false;}
+   return true;
+ }
  const getSession=(req,res)=>{
    const key=(req.headers.cookie??'').split(';').map(c=>c.trim()).find(c=>c.startsWith('framecraft='))?.slice(11);
    if(key&&sessions.has(key))return sessions.get(key);
    if(sessions.size>=50)throw Error('Session limit reached. Restart the local server when no work is active.');
    const id=randomBytes(24).toString('hex'),s={threads:[],busy:false};
    sessions.set(id,s);
-   res.setHeader('Set-Cookie','framecraft='+id+'; HttpOnly; SameSite=Strict; Path=/');
+   res.setHeader('Set-Cookie','framecraft='+id+'; HttpOnly; SameSite=Strict; Path=/'+(reviewer?'; Secure':''));
    return s;
  };
  const json=(res,status,body)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(body));};
@@ -42,8 +49,13 @@ export function createApp({provider=null,demo=false,allowLive=false}={}) {
  }
  return http.createServer(async(req,res)=>{
   const host=req.headers.host??'';
-  if(!/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(host))return fail(res,403,'Local access only.');
-  if(req.method!=='GET'&&req.headers.origin!=='http://'+host)return fail(res,403,'Origin mismatch.');
+  if(reviewer){
+    if(Date.now()>=reviewer.expiresAt||host!==reviewer.host||req.headers['x-forwarded-proto']!=='https')return fail(res,403,'Reviewer access unavailable.');
+    if(!reviewerAuthorized(req.headers.authorization,reviewer)){
+      res.setHeader('WWW-Authenticate','Basic realm="Framecraft review", charset="UTF-8"');return fail(res,401,'Sign in to review.');
+    }
+  } else if(!/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/.test(host))return fail(res,403,'Local access only.');
+  if(req.method!=='GET'&&req.headers.origin!==(reviewer?reviewer.origin:'http://'+host))return fail(res,403,'Origin mismatch.');
   res.setHeader('X-Content-Type-Options','nosniff');
   res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https:; media-src 'self' https:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -63,7 +75,7 @@ export function createApp({provider=null,demo=false,allowLive=false}={}) {
          try {update(t,await provider.retrieve(t.snapshot.id));} catch {t.notice='Connection lost while observing. The task may still be running; reconnect without resubmitting.';} finally {t.retrieving=false;}
        }
      }
-     return json(res,200,{mode:demo?'demo':allowLive&&provider?'live':'locked',threads:publish(s)});
+     return json(res,200,{mode:demo?'demo':liveReady?'live':'locked',threads:publish(s)});
    }
    if(req.method!=='POST')return fail(res,404,'Not found.');
    if(!req.headers['content-type']?.startsWith('application/json'))return fail(res,415,'Use JSON.');
@@ -76,7 +88,7 @@ export function createApp({provider=null,demo=false,allowLive=false}={}) {
    const c=s.threads.find(c=>c.id===b.threadId);
    if(!c)return fail(res,404,'Conversation not found.');
    if(path==='/api/send'){
-     if(!provider||(!demo&&!allowLive))return fail(res,503,'Live provider is locked. Use local demo mode or set a server key and explicitly enable generation.');
+     if(!provider||(!demo&&!liveReady))return fail(res,503,'Live provider is locked. Use local demo mode or set a server key and explicitly enable generation.');
      if(!demo&&b.consent!==true)return fail(res,400,'Confirm possible provider charges before sending.');
      if(typeof b.prompt!=='string'||!b.prompt.trim()||b.prompt.length>2000||!uuid.test(b.clientId??''))return fail(res,400,'Prompt (1–2,000 characters) and request ID required.');
      if(c.turns.some(t=>t.id===b.clientId))return json(res,200,{threads:publish(s)});
@@ -88,8 +100,8 @@ export function createApp({provider=null,demo=false,allowLive=false}={}) {
      if(b.referenceUrl){
        const url=safeHttps(b.referenceUrl);
        if(!url||url.length>1500)return fail(res,400,'Use a public HTTPS reference URL.');
-       if(!['image','video'].includes(b.referenceKind))return fail(res,400,'Specify image or video.');
-       ref={part:b.referenceKind==='image'?{type:'input_image',image_url:url}:{type:'input_file',file_url:url,mime_type:'video/mp4'},label:b.referenceKind+' URL'};
+       if(b.referenceKind!=='image')return fail(res,400,'Image references only.');
+       ref={part:{type:'input_image',image_url:url},label:'Image URL'};
      }
      if(b.artifactId){
        if(ref)return fail(res,400,'Choose one reference.');
@@ -97,6 +109,7 @@ export function createApp({provider=null,demo=false,allowLive=false}={}) {
        ref={part:{type:'fal.input_artifact',artifact_id:b.artifactId},label:'Previous result'};
      }
      return mutate(s,res,async()=>{
+       if(!await reserve(res))return;
        const t={id:b.clientId,prompt,reference:ref,snapshot:null,submitting:true};
        c.turns.push(t);if(c.turns.length===1)c.title=prompt.slice(0,55);
        try {update(t,await provider.create(buildInput(prompt,ref?.part),canFollow(previous)?previous.conversation:null,'framecraft-'+t.id));}
@@ -111,10 +124,27 @@ export function createApp({provider=null,demo=false,allowLive=false}={}) {
      if(!demo&&b.consent!==true)return fail(res,400,'Confirm possible provider charges before continuing.');
      const p=t.snapshot.pending.find(p=>p.id===b.inputId);
      if(t.snapshot.phase!=='waiting_for_input'||t.snapshot.needsRecovery||t.answerUncertain)return fail(res,409,'Input request is not ready or its prior submission is uncertain.');
+     if(!demo&&p?.kind==='approval'&&b.answer?.decision==='approve'&&(!p.target||b.approvalTarget?.itemId!==p.target?.itemId||b.approvalTarget?.revision!==p.target?.revision||b.approvalTarget?.model!==p.model))return fail(res,409,'Approval target changed. Refresh before answering.');
      let answer;
      try {answer=validateAnswer(p,b.answer);} catch(e){return fail(res,400,e.message);}
      if(t.retrieving)return fail(res,409,'Refresh the current task first.');
      return mutate(s,res,async()=>{
+       if(!demo){
+         if(!liveReady)return fail(res,503,'Live provider is locked.');
+         // Refresh the same response and bind the decision to its exact latest pending target.
+         try {
+           const fresh=await provider.retrieve(t.snapshot.id);
+           const latest=displaySnapshot(fresh);
+           const current=latest.pending.find(q=>q.id===p.id);
+           if(latest.id!==t.snapshot.id||!Number.isInteger(latest.sequence)||latest.phase!=='waiting_for_input'||latest.needsRecovery||!current||
+             JSON.stringify(current)!==JSON.stringify(p)||latest.sequence!==t.snapshot.sequence)
+             {update(t,fresh);return fail(res,409,'The pending request changed. Refresh before answering.');}
+           validateAnswer(current,b.answer);
+         } catch {return fail(res,409,'Unable to verify current approval. No answer sent.');}
+         if(answer.kind==='approval'&&answer.decision==='approve'&&t.approved)return fail(res,409,'Only one image-generation approval per turn.');
+         if(!await reserve(res))return;
+         if(answer.kind==='approval'&&answer.decision==='approve')t.approved=true;
+       }
        try {update(t,await provider.answer(t.snapshot.id,{input_request_id:p.id,answer},'framecraft-answer-'+randomUUID()));}
        catch {t.answerUncertain=true;t.notice='Answer outcome unknown. No duplicate answer sent; check the provider dashboard.';}
        json(res,200,{threads:publish(s)});
@@ -136,8 +166,11 @@ export function createApp({provider=null,demo=false,allowLive=false}={}) {
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  const demo=process.argv.includes('--demo');
  const allowLive=process.env.ENABLE_LIVE_GENERATION==='1';
- const provider=demo?createDemoProvider():allowLive&&process.env.FAL_KEY?createProvider({key:process.env.FAL_KEY}):null;
- const server=createApp({provider,demo,allowLive});
+ const providerScopeVerified=process.env.FAL_IMAGE_SCOPE_VERIFIED==='1';
+ const reviewer=process.env.REVIEWER_ORIGIN?reviewerConfig({origin:process.env.REVIEWER_ORIGIN,username:process.env.REVIEWER_USERNAME,password:process.env.REVIEWER_PASSWORD,expiresAt:process.env.REVIEWER_EXPIRES_AT}):null;
+ const budget=allowLive&&!demo&&providerScopeVerified?await durableBudget(process.env.FRAMECRAFT_BUDGET_DIR,Number(process.env.FRAMECRAFT_MUTATION_LIMIT)):null;
+ const provider=demo?createDemoProvider():allowLive&&providerScopeVerified&&process.env.FAL_KEY?createProvider({key:process.env.FAL_KEY}):null;
+ const server=createApp({provider,demo,allowLive,budget,reviewer,providerScopeVerified});
  const port=Number(process.env.PORT??3000);
- server.listen(port,'127.0.0.1',()=>console.log('Framecraft running at http://127.0.0.1:'+port+' ('+(demo?'SIMULATED demo':provider?'live; requests may incur charges':'live locked')+')'));
+ server.listen(port,reviewer?'0.0.0.0':'127.0.0.1',()=>console.log('Framecraft running in '+(reviewer?'reviewer':'loopback')+' mode on port '+port+' ('+(demo?'SIMULATED demo':provider?'live; requests may incur charges':'live locked')+')'));
 }
