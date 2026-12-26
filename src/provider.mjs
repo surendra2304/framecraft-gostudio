@@ -1,5 +1,16 @@
 import { createFalClient } from '@fal-ai/client';
 
+export const IMAGE_MODELS = Object.freeze(['fal-ai/flux/schnell','fal-ai/flux/dev','google/nano-banana-2.1','openai/gpt-image-2','google/nano-banana-2.1/edit','openai/gpt-image-2/edit']);
+const MODELS = new Set(IMAGE_MODELS);
+export function approvalModel(r,p) {
+  if (p.kind!=='approval'||typeof p.target?.item_id!=='string'||!Number.isInteger(p.target.revision)) return null;
+  const blocks=(r.output??[]).filter(o=>o.type==='message').flatMap(o=>o.content??[]).filter(b=>b.type==='fal.block'&&b.kind==='plan'&&b.id===p.target.item_id);
+  if(blocks.length!==1||blocks[0].revision!==p.target.revision) return null;
+  const steps=blocks[0].data?.steps;
+  if(!Array.isArray(steps)||steps.length!==1) return null;
+  const step=steps[0];
+  return step?.model_pinned===true&&step.requires_approval===true&&MODELS.has(step.endpoint_id)?step.endpoint_id:null;
+}
 const bounded = { timeoutMs: 30_000 };
 export function createProvider({key, fetchImpl}={}) {
   if (!key) throw new Error('FAL_KEY is required for live generation.');
@@ -8,7 +19,7 @@ export function createProvider({key, fetchImpl}={}) {
   return {
     async create(input,conversation,idempotencyKey) {
       return agent.responses.create({
-        input, ...(conversation?{conversation}:{}), fal:{on_ambiguity:'ask'}
+        input, ...(conversation?{conversation}:{}), fal:{on_ambiguity:'ask',generation_settings_overrides:{reviewBeforeGenerating:true,groups:{'text-to-image':{model:'fal-ai/flux/schnell'}},preferredModels:{'text-to-image':'fal-ai/flux/schnell'}}}
       },{...bounded,idempotencyKey});
     },
     async retrieve(id) {return agent.responses.retrieve(id,bounded);},
@@ -41,14 +52,15 @@ export function displaySnapshot(r,{demo=false}={}) {
     for(const file of artifact.files ?? []) {
       const mime = file.mime_type ?? '';
       const url = demo && file.url === '/demo-art.svg' ? file.url : safeHttps(file.url);
-      if(url && /^(image|video)\//.test(mime)) files.push({id:artifact.id,mime,url,role:text(file.role)});
+      if(url && /^image\//.test(mime)) files.push({id:artifact.id,mime,url,role:text(file.role)});
     }
   }
   const operations=(r.output??[]).filter(v=>v.type==='fal.operation').map(o=>({status:text(o.status),label:text(o.title??o.name??o.operation?.title??'Generation task'),failed:!!o.error}));
   const pending=(r.pending_inputs??[]).filter(p=>p.status==='pending').map(p=>({
     id:p.id,kind:p.kind??p.request?.kind,prompt:text(p.prompt??p.request?.prompt??p.title),
     questions:(p.questions??p.request?.questions??[]).map(q=>({id:q.id,text:text(q.text??q.label??q.prompt),multiple:q.multiple===true,allowText:q.allow_text===true,options:(q.options??[]).map(o=>({id:o.id,text:text(o.label??o.text)}))})),
-    allowed:p.accepted_answers??p.request?.accepted_answers??[]
+    model:approvalModel(r,p),target:p.kind==='approval'&&p.target?{itemId:p.target.item_id,revision:p.target.revision}:null,demo,
+    allowed:(p.accepted_answers??p.request?.accepted_answers??[]).filter(d=>d==='reject'||(d==='approve'&&(demo||approvalModel(r,p))))
   }));
   return {
     id:r.id,status:r.status,phase:r.fal?.phase??'',conversation:r.fal?.conversation_id??null,
@@ -62,6 +74,7 @@ export function validateAnswer(p,answer) {
   if(p.kind==='approval') {
     if(answer.kind!=='approval'||!['approve','reject'].includes(answer.decision)||!p.allowed.includes(answer.decision))
       throw new Error('Choose a permitted approval decision.');
+    if(answer.decision==='approve'&&!p.model&&!p.demo)throw new Error('The requested image model is not verified.');
     return {kind:'approval',decision:answer.decision};
   }
   if(answer.kind!=='answers'||!p.questions.length||!Array.isArray(answer.answers)||answer.answers.length!==p.questions.length)
