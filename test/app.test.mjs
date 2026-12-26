@@ -16,8 +16,8 @@ const media={id:'art-test',type:'fal.artifact',kind:'media',media_type:'image',r
 const message={id:'msg-test',type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text:'Your test image is ready.',annotations:[]}]};
 const question={id:'input-test',type:'fal.input_request',kind:'clarification',status:'pending',prompt:'Choose aspect ratio.',questions:[{id:'ratio',text:'Aspect ratio',multiple:false,allow_text:false,options:[{id:'wide',label:'Wide'}]}]};
 function approvalEnvelope(revision=1,endpoint='fal-ai/flux/schnell'){
- const approval={id:'approve-1',type:'fal.input_request',kind:'approval',status:'pending',target:{item_id:'plan-1',revision},accepted_answers:['approve','reject']};
- const plan={id:'plan-1',type:'fal.block',kind:'plan',revision,data:{steps:[{id:'step-1',endpoint_id:endpoint,model_pinned:true,requires_approval:true}]}};
+ const approval={id:'approve-1',type:'fal.input_request',kind:'approval',status:'pending',prompt:'Review generation',target:{item_id:'plan-1',revision},accepted_answers:['approve','reject']};
+ const plan={id:'plan-1',type:'fal.block',kind:'plan',revision,fallback_text:'Review one image.',data:{steps:[{id:'step-1',endpoint_id:endpoint,model_pinned:true,requires_approval:true}]}};
  return envelope({status:'in_progress',phase:'waiting_for_input',sequence:revision,output:[{...message,content:[plan]},approval],pending:[approval.id]});
 }
 function wire(mode='basic'){
@@ -150,6 +150,12 @@ test('approval is never implicit and only a permitted decision goes to SDK',()=>
  assert.deepEqual(validateAnswer(approval,{kind:'approval',decision:'reject'}),{kind:'approval',decision:'reject'});
 });
 
+test('actual SDK parses plan and approval envelope',async()=>{
+ const f=wire('approval-ok');
+ const result=await f.provider.create('One image',null,'approval-fixture');
+ const snapshot=displaySnapshot(result);
+ assert.equal(snapshot.pending[0].model,'fal-ai/flux/schnell');
+});
 for(const mode of ['approval-ok','approval-stale','approval-video']){
  test('HTTP approval target and model binding: '+mode,async t=>{
   const f=await serverFixture(t,mode),req=f.session();
