@@ -15,7 +15,7 @@ function render(force=false){
  const key=JSON.stringify([state,selected]);if(!force&&key===lastRender)return;lastRender=key;
  const c=current();
  $('mode').textContent=state.mode==='demo'?'SIMULATED PREVIEW':state.mode==='live'?'LIVE · FAL AGENT':'LIVE LOCKED';
- $('side-mode').textContent=state.mode==='demo'?'Local demo · no credits':'Private local workspace';
+ $('side-mode').textContent=state.mode==='demo'?'Local demo · no credits':'Private image workspace';
  $('consentRow').hidden=state.mode!=='live';
  $('title').textContent=c?.title??'New canvas';
  $('history').replaceChildren();
@@ -48,12 +48,10 @@ function turnView(c,t){
  a.append(progress);
  if(s.error||s.operations.some(o=>o.failed))a.append(h('div','notice',s.error||'At least one generation operation failed. Other available output may still be usable.'));
  if(t.notice)a.append(h('div','notice',t.notice));
- if(s.status==='completed'&&!s.files.length)a.append(h('div','notice','No media artifact was returned. The task completed without a verified image or video.'));
+ if(s.status==='completed'&&!s.files.length)a.append(h('div','notice','No media artifact was returned. The task completed without a verified image.'));
  if(s.files.length){
   const grid=h('div','artifact-grid');
-  for(const f of s.files){const card=h('div','artifact');let m;
-   if(f.mime.startsWith('video/')){m=h('video');m.controls=true;m.preload='metadata';}
-   else {m=h('img');m.alt='Agent output image';m.loading='lazy';}
+  for(const f of s.files){const card=h('div','artifact');const m=h('img');m.alt='Agent output image';m.loading='lazy';
    m.src=f.url;m.referrerPolicy='no-referrer';m.onerror=()=>{m.replaceWith(h('p','notice','Preview unavailable. The link may have expired.'));};
    const footer=h('footer');const link=h('a','','Open output ↗');link.href=f.url;link.target='_blank';link.rel='noopener noreferrer';
    const b=h('button','','Refine');b.disabled=!terminal.has(s.status);b.onclick=()=>{artifactId=f.id;$('artifactRef').hidden=false;$('artifactRef').textContent='Using selected previous output. Remove with × Reference.';$('referenceRow').hidden=true;$('referenceUrl').value='';$('prompt').focus();};
@@ -66,7 +64,8 @@ function turnView(c,t){
 function inputView(c,t,p){
  const el=h('div','answer');el.append(h('strong','',p.prompt||'Agent needs your input'));
  if(p.kind==='approval'){
-  el.append(h('div','notice','An approval can trigger a billable operation. No action is approved automatically.'));
+  el.append(h('div','notice','An approval can trigger a billable image operation. No action is approved automatically.'));
+  el.append(h('div','notice',p.model?'Pinned model: '+p.model:p.demo?'Simulated model only.':'Model or target not verified; approval is blocked.'));
   for(const decision of p.allowed.filter(d=>['approve','reject'].includes(d))){let b=h('button','',decision==='approve'?'Approve requested action':'Reject requested action');
    b.onclick=()=>answer(c,t,p,{kind:'approval',decision});el.append(b);}
  }else if(p.questions.length){
@@ -84,7 +83,7 @@ function inputView(c,t,p){
 }
 function answer(c,t,p,answer){
  if(!consent()){alertMsg('Check the provider cost confirmation before continuing.');return;}
- post('/api/answer',{threadId:c.id,turnId:t.id,inputId:p.id,answer,consent:true}).then(()=>$('consent').checked=false);
+ post('/api/answer',{threadId:c.id,turnId:t.id,inputId:p.id,answer,consent:true,...(p.target?{approvalTarget:{...p.target,model:p.model}}:{})}).then(()=>$('consent').checked=false);
 }
 async function post(path,body){
  if(requesting)return;
