@@ -7,27 +7,36 @@ A small GoStudio product-engineering assignment built with the official **fal Ag
 1. Install Node.js **22.22+** and npm.
 2. Run `npm ci`.
 3. No-credit UI preview: `npm start -- --demo`, then open http://127.0.0.1:3000. The image is a hand-authored SVG fixture, not a live provider result. No key or provider call is needed.
-4. For live acceptance only, obtain an authorized AGENT-scoped key with provider-enforced model restrictions and a finite provider credit budget. Verify the six endpoints below and that video/other endpoints cannot execute, then configure the server environment. Do not set the scope-attestation flag merely to bypass the lock. Create a private persistent budget directory (0700) outside the repository and configure the path and total mutation count. Confirm cost consent on each task or answer. Never add a key to Git, browser code, logs or screenshots.
+4. For a separate, explicitly authorized owner-only live acceptance, verify an AGENT-scoped key with provider-enforced image model, finite credit and single-image restrictions. Use the `owner-live-once` loopback profile and the exact bounded fixture below. Live generation is not enabled for hosted reviewers. Never add a key to Git, browser code, logs or screenshots.
 
 Environment variables:
 
 | Variable | Meaning |
 |---|---|
-| FAL_KEY | Server-only Agent-scoped fal API key |
-| ENABLE_LIVE_GENERATION | 1 explicitly unlocks provider requests; default off |
+| FRAMECRAFT_DEPLOYMENT_PROFILE | `free-review-demo` for authenticated simulated hosting; `owner-live-once` for one explicitly authorized local fixture; unset for local no-credit demo |
+| FAL_KEY | Server-only Agent-scoped key, local owner fixture only; never configure on reviewer host |
+| ENABLE_LIVE_GENERATION | 1 requires the explicit owner-live-once profile, verified scope and durable lease; default off |
 | FAL_IMAGE_SCOPE_VERIFIED | 1 only after independent verification of provider-enforced model and credit scope |
 | FRAMECRAFT_BUDGET_DIR | Absolute pre-existing private persistent directory (0700); never clear while the key is active |
-| FRAMECRAFT_MUTATION_LIMIT | Total create+answer mutations, 1–6; conservative slots spent even if provider acknowledgement is lost |
+| FRAMECRAFT_MUTATION_LIMIT | Exactly 2 for owner-live-once (one create and one approval); conservative slots spent even if acknowledgement is lost |
 | REVIEWER_ORIGIN | Exact HTTPS origin, optional; without it server binds only to loopback |
 | REVIEWER_USERNAME / REVIEWER_PASSWORD | Private reviewer credentials; password at least 20 characters |
 | REVIEWER_EXPIRES_AT | Access expiry timestamp, no later than the provider key expiry |
 | PORT | Optional port; default 3000 |
 
-No public paid endpoint has been deployed. Reviewer mode requires an HTTPS reverse proxy that replaces (not appends) the forwarded-proto header, preserves the exact Host, and does not expose the backend port directly. Every route requires HTTP Basic authentication, access is time-boxed and session cookies are Secure. Use one instance with persistent storage. A proxy deployment, actual authentication and budget persistence must be independently verified before exposure. The app's mutation cap is an additional guardrail, not a promise about fal's image count, costs or provider-side behavior.
+No public or paid endpoint has been deployed. Hosted reviewer mode is explicitly simulated: `FRAMECRAFT_DEPLOYMENT_PROFILE=free-review-demo`, `npm start -- --demo`, both live flags off, and no provider key. It requires an HTTPS reverse proxy that replaces (not appends) forwarded-proto, preserves the exact Host, and does not expose the backend port directly. Every route requires time-boxed HTTP Basic authentication; cookies are Secure and authenticated API requests have a bounded 120-per-minute window with Retry-After. A real proxy deployment and auth must be verified before exposure. Free hosts may lose local files and in-memory history at restart, so do not use their ephemeral storage as a live billing budget.
 
-Exact permitted generation endpoint IDs: `fal-ai/flux/schnell`, `fal-ai/flux/dev`, `google/nano-banana-2.1`, `openai/gpt-image-2`; editing: `google/nano-banana-2.1/edit`, `openai/gpt-image-2/edit`. SDK request settings request a review checkpoint and prefer Flux Schnell, but preferences are NOT a provider enforceable allowlist. The app approves only a single, pinned plan step with an allowlisted endpoint and approval target ID/revision matching the current SDK response. Unrecognized targets fail closed; any stale or changed approval is rejected. A real SDK approval structure and actual provider key restriction are still unverified.
+Exact permitted generation endpoint IDs: `fal-ai/flux/schnell`, `fal-ai/flux/dev`, `google/nano-banana-2.1`, `openai/gpt-image-2`; editing: `google/nano-banana-2.1/edit`, `openai/gpt-image-2/edit`. SDK request settings request a review checkpoint and prefer Flux Schnell, but preferences are NOT a provider enforceable allowlist. The app approves only a single, pinned plan step with an allowlisted endpoint and approval target ID/revision matching the current SDK response. Unrecognized targets fail closed; any stale or changed approval is rejected. The one-off owner fixture narrows approval further to the exact pinned `fal-ai/flux/schnell` step. The SDK plan step has no machine-verifiable output-count field; one pinned step and a one-image prompt are not a guarantee of one provider image or a hard spend cap. Actual provider-side scope, quantity/cost limits and live approval behavior remain unverified.
+
+## Owner-only acceptance (not yet run)
+
+Use a pre-existing private persistent directory (0700) outside the repo for one candidate-key campaign. Only after separate owner authorization and verification of provider-enforced limits, create a private regular empty `owner-approved` marker and configure `owner-live-once`, the local-only flags, and exactly two mutation slots. Startup atomically consumes `owner-run-consumed`, which is never automatically deleted. Concurrent starts/restarts in the same directory fail closed. Never clear/rearm the directory or retry an uncertain outcome without reconciliation and separate approval.
+
+Only the exact `OWNER_IMAGE_FIXTURE` geometry prompt, no reference, no clarification or alternate model, and one exact current pinned Flux Schnell approval are permitted. The application allows one attempted create across sessions. If cost, quantity, model or plan cannot be verified, stop before approval. Any actual result and credit receipt must be checked independently; do not expose credentials. The hosted reviewer never uses the live key.
 
 ## V1: what is implemented
+
+The general UI flow below is available in simulated demo mode and the SDK adapter is tested locally with synthetic transport. Actual owner acceptance is intentionally restricted to the one-off fixture above.
 
 - A first-time user can start from one of three suggestions or type any creative goal.
 - Real SDK `responses.create()` starts a task; accepted response ID is kept in a server-owned local conversation. `responses.retrieve()` observes the same task. Status and text are derived from actual response snapshots, not invented percentages.
@@ -47,9 +56,9 @@ Exact permitted generation endpoint IDs: `fal-ai/flux/schnell`, `fal-ai/flux/dev
 
 ## Tests and verification
 
-`npm test` runs local HTTP integration and **the actual installed SDK** with an injected synthetic fetch transport (no fal requests). It checks create/read/answer/cancel, media getters, charge confirmation, duplicate/lost acknowledgement, session and artifact ownership, invalid references, origin fencing, exact pinned model/revision approval, video rejection, durable mutation slots, reviewer authentication and static UI delivery. The mock transport is deliberately separate from the real runtime provider.
+`npm test` runs local HTTP integration and **the actual installed SDK** with an injected synthetic fetch transport (no fal requests). It checks create/read/answer/cancel, media getters, charge confirmation, duplicate/lost acknowledgement, session and artifact ownership, invalid references, origin fencing, exact pinned model/revision approval, video rejection, durable mutation slots, reviewer authentication, static UI delivery, explicit free-demo lock, one-shot persistent startup lease, authenticated rate limiting, constrained fixture admission, and the actual simulated reviewer flow. The mock transport is deliberately separate from the real runtime provider.
 
-**Acceptance status:** offline SDK transport and application path tested; no live fal generation has been run and no credits have been spent. The SVG demo is illustrative only. For a real acceptance, use an authorized account, create one low-cost image, inspect the returned SDK artifact and verify the actual cost in the provider dashboard. Then try a clarification or refinement and cancel a running task if safe. The provider, not this app, determines the generation cost; the checkbox is consent, not a hard cap.
+**Acceptance status:** offline SDK transport and application path tested; no live fal generation has been run and no credits have been spent. The SVG demo is illustrative only. For real acceptance, follow the separate owner-only one-off gate above; do not proceed if the provider-side single-image and cost bounds cannot be verified. Inspect the returned SDK artifact and actual credit receipt if authorized. The provider, not this app, determines generation cost; the checkbox is consent, not a hard cap.
 
 Official references: [Agent quickstart](https://fal.ai/docs/documentation/agent/sdk/quickstart), [responses and recovery](https://fal.ai/docs/documentation/agent/sdk/responses), [questions and approvals](https://fal.ai/docs/documentation/agent/sdk/inputs), [media and costs](https://fal.ai/docs/documentation/agent/sdk/media), [access and pricing](https://fal.ai/docs/documentation/agent/access-and-pricing).
 
