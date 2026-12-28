@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,chmod} from 'node:fs/promises';
+import {mkdtemp,rm,chmod,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {durableBudget,reviewerConfig} from '../src/reviewer.mjs';
+import {durableBudget,claimOwnerLiveRun,reviewerConfig} from '../src/reviewer.mjs';
 import {randomUUID} from 'node:crypto';
 import {createProvider,displaySnapshot,validateAnswer,buildInput} from '../src/provider.mjs';
-import {createApp} from '../src/server.mjs';
+import {createApp,assertDeploymentProfile,OWNER_IMAGE_FIXTURE} from '../src/server.mjs';
 
 const rid='resp-test',cid='conv-test';
 function envelope({status='queued',phase='queued',sequence=0,output=[],pending=[]}={}){
@@ -198,4 +198,85 @@ test('reviewer authentication, HTTPS and origin gates cover every route',async t
  assert.equal((await req('/api/new','POST',{...auth,origin:'https://evil.invalid','content-type':'application/json'},'{}')).status,403);
  const state=await req('/api/state','GET',auth);assert.equal(state.status,200);assert.match(state.headers['set-cookie'][0],/Secure/);
  assert.equal(f.calls.length,0);
+});
+
+test('free review deployment never unlocks live and owner profile is explicit loopback only',()=>{
+ const reviewer={};const base={demo:true,allowLive:false,providerScopeVerified:false,reviewer,mutationLimit:2};
+ assert.doesNotThrow(()=>assertDeploymentProfile({...base,profile:'free-review-demo'}));
+ assert.throws(()=>assertDeploymentProfile({...base,profile:'free-review-demo',allowLive:true}));
+ assert.throws(()=>assertDeploymentProfile({...base,profile:'free-review-demo',reviewer:null}));
+ assert.throws(()=>assertDeploymentProfile({...base,profile:'free-review-demo',demo:false}));
+ assert.throws(()=>assertDeploymentProfile({demo:false,allowLive:true,providerScopeVerified:true,reviewer:null}));
+ const owner={profile:'owner-live-once',demo:false,allowLive:true,providerScopeVerified:true,reviewer:null,mutationLimit:2};
+ assert.doesNotThrow(()=>assertDeploymentProfile(owner));
+ assert.throws(()=>assertDeploymentProfile({...owner,reviewer}));
+ assert.throws(()=>assertDeploymentProfile({...owner,mutationLimit:3}));
+});
+test('owner live startup lease requires manual marker and survives competing/restarted process',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'framecraft-owner-'));await chmod(dir,0o700);
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ await assert.rejects(claimOwnerLiveRun(dir));
+ await writeFile(join(dir,'owner-approved'),'',{mode:0o600});
+ const claims=await Promise.allSettled([claimOwnerLiveRun(dir),claimOwnerLiveRun(dir)]);
+ assert.equal(claims.filter(x=>x.status==='fulfilled').length,1);
+ await assert.rejects(claimOwnerLiveRun(dir));
+});
+test('hosted authenticated rate budget is shared and refills, unauthenticated requests cannot consume it',async t=>{
+ const reviewer=reviewerConfig({origin:'https://review.example.invalid',username:'reviewer',password:'fixture-password-not-real-123',expiresAt:'2099-01-01T00:00:00Z'});
+ let now=0;
+ const f=wire(),server=createApp({provider:f.provider,allowLive:false,reviewer,reviewRateOptions:{limit:2,windowMs:60000,clock:()=>now}});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const {request}=await import('node:http');
+ const req=(auth=true)=>new Promise((resolve,reject)=>{
+  const headers={host:reviewer.host,'x-forwarded-proto':'https',...(auth?{authorization:'Basic '+Buffer.from(reviewer.username+':'+reviewer.password).toString('base64')}:{})};
+  const r=request({hostname:'127.0.0.1',port:server.address().port,path:'/api/state',headers},res=>{res.resume();res.on('end',()=>resolve({status:res.statusCode,headers:res.headers}));});
+  r.on('error',reject);r.end();
+ });
+ assert.equal((await req(false)).status,401);
+ assert.equal((await req()).status,200);assert.equal((await req()).status,200);
+ const denied=await req();assert.equal(denied.status,429);assert.equal(denied.headers['retry-after'],'60');
+ now=60000;assert.equal((await req()).status,200);assert.equal(f.calls.length,0);
+});
+test('owner fixture rejects reference and other prompts, atomically limits competing sessions and permits only one pinned approval',async t=>{
+ const f=wire('approval'),dir=await mkdtemp(join(tmpdir(),'framecraft-fixture-'));await chmod(dir,0o700);t.after(()=>rm(dir,{recursive:true,force:true}));
+ const server=createApp({provider:f.provider,allowLive:true,providerScopeVerified:true,budget:await durableBudget(dir,2),ownerFixture:true});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const base='http://127.0.0.1:'+server.address().port;
+ function session(){let cookie='';return async(path,body)=>{const headers={Cookie:cookie,...(body?{Origin:base,'Content-Type':'application/json'}:{})};const res=await fetch(base+path,body?{method:'POST',headers,body:JSON.stringify(body)}:{headers});if(res.headers.get('set-cookie'))cookie=res.headers.get('set-cookie').split(';')[0];return {status:res.status,data:await res.json()};};}
+ const a=session(),b=session(),ca=(await a('/api/new',{})).data.id,cb=(await b('/api/new',{})).data.id;
+ const payload={threadId:ca,clientId:randomUUID(),prompt:OWNER_IMAGE_FIXTURE,consent:true};
+ assert.equal((await a('/api/send',{...payload,prompt:'other'})).status,400);
+ assert.equal((await a('/api/send',{...payload,referenceUrl:'https://example.invalid/x.png',referenceKind:'image'})).status,400);
+ const [ra,rb]=await Promise.all([a('/api/send',payload),b('/api/send',{...payload,threadId:cb,clientId:randomUUID()})]);
+ assert.deepEqual([ra.status,rb.status].sort(),[200,409]);assert.equal(f.sent,1);
+ const winner=ra.status===200?a:b,result=ra.status===200?ra:rb,threadId=ra.status===200?ca:cb;
+ const turn=result.data.threads[0].turns[0],pending=turn.snapshot.pending[0];
+ const approval={threadId,turnId:turn.id,inputId:pending.id,answer:{kind:'approval',decision:'approve'},approvalTarget:{...pending.target,model:pending.model},consent:true};
+ assert.equal((await winner('/api/answer',approval)).status,200);
+ assert.equal(f.calls.filter(x=>x.method==='POST').length,2);
+ assert.equal((await winner('/api/answer',approval)).status,409);
+});
+
+test('actual free reviewer demo serves protected UI and clearly labeled simulated workflow',async t=>{
+ const {createDemoProvider}=await import('../src/demo.mjs');
+ const reviewer=reviewerConfig({origin:'https://review.example.invalid',username:'reviewer',password:'fixture-password-not-real-123',expiresAt:'2099-01-01T00:00:00Z'});
+ const server=createApp({provider:createDemoProvider(),demo:true,reviewer});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const {request}=await import('node:http');let cookie='';
+ const req=(path,body,authenticated=true)=>new Promise((resolve,reject)=>{
+   const headers={host:reviewer.host,'x-forwarded-proto':'https',cookie,...(authenticated?{authorization:'Basic '+Buffer.from(reviewer.username+':'+reviewer.password).toString('base64')}:{}),...(body?{origin:reviewer.origin,'Content-Type':'application/json'}:{})};
+   const r=request({hostname:'127.0.0.1',port:server.address().port,path,method:body?'POST':'GET',headers},res=>{
+      if(res.headers['set-cookie'])cookie=res.headers['set-cookie'][0].split(';')[0];
+      let raw='';res.setEncoding('utf8');res.on('data',c=>raw+=c);res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,raw,data:res.headers['content-type']?.startsWith('application/json')?JSON.parse(raw):null}));
+   });r.on('error',reject);r.end(body?JSON.stringify(body):undefined);
+ });
+ assert.equal((await req('/',undefined,false)).status,401);
+ assert.equal((await req('/demo-art.svg',undefined,false)).status,401);
+ assert.equal((await req('/')).status,200);
+ const state=await req('/api/state');assert.equal(state.data.mode,'demo');assert.match(state.headers['set-cookie'][0],/Secure/);
+ const id=(await req('/api/new',{})).data.id;
+ assert.equal((await req('/api/send',{threadId:id,clientId:randomUUID(),prompt:'illustrative geometry'})).status,200);
+ await req('/api/state');const done=(await req('/api/state')).data.threads[0].turns[0].snapshot;
+ assert.equal(done.status,'completed');assert.match(done.text,/local fixture, not an AI generation/);assert.equal(done.files[0].url,'/demo-art.svg');
+ assert.equal((await req('/demo-art.svg')).status,200);
 });
