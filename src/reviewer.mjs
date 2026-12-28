@@ -1,4 +1,4 @@
-import { open, stat } from 'node:fs/promises';
+import { open, stat, lstat } from 'node:fs/promises';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 
@@ -22,6 +22,20 @@ export async function durableBudget(directory,limit) {
       return false;
     }
   };
+}
+// One deliberately armed, private, persistent directory per candidate key campaign.
+export async function claimOwnerLiveRun(directory) {
+  if(!isAbsolute(directory??''))throw Error('Owner live run needs an absolute persistent private directory.');
+  const info=await lstat(directory);
+  const uid=process.getuid?.();
+  if(!info.isDirectory()||(info.mode&0o077)!==0||(uid!==undefined&&info.uid!==uid))throw Error('Owner run directory is not private or owner-controlled.');
+  const armed=await lstat(join(directory,'owner-approved'));
+  if(!armed.isFile()||(armed.mode&0o077)!==0||(uid!==undefined&&armed.uid!==uid))throw Error('Owner approval marker must be a private regular file.');
+  // Do not read any marker contents, key, or credential. Never delete this receipt.
+  const receipt=await open(join(directory,'owner-run-consumed'),'wx',0o600);
+  try {await receipt.sync();} finally {await receipt.close();}
+  const dir=await open(directory,'r');
+  try {await dir.sync();} finally {await dir.close();}
 }
 const digest=s=>createHash('sha256').update(s).digest();
 export function reviewerAuthorized(header,reviewer) {
